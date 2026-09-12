@@ -1,0 +1,50 @@
+{
+  "recording": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "title": "Example Recording (Remake)",
+    "recording-relation-list": [
+      {
+        "type": "remix",
+        "direction": "backward",
+        "target": "22222222-2222-2222-2222-222222222222",
+        "attribute-list": [],
+        "recording": {
+          "id": "22222222-2222-2222-2222-222222222222",
+          "title": "Example Original Recording"
+        }
+      },
+      {
+        "type": "samples material",
+        "direction": "forward",
+        "target": "33333333-3333-3333-3333-333333333333",
+        "attribute-list": [],
+        "recording": {
+          "id": "33333333-3333-3333-3333-333333333333",
+          "title": "Example Sampled Recording"
+        }
+      }
+    ],
+    "work-relation-list": [
+      {
+        "type": "performance",
+        "target": "44444444-4444-4444-4444-444444444444",
+        "attribute-list": ["cover"],
+        "work": {
+          "id": "44444444-4444-4444-4444-444444444444",
+          "title": "Example Underlying Work"
+        }
+      }
+    ],
+    "artist-relation-list": [
+      {
+        "type": "remixer",
+        "target": "55555555-5555-5555-5555-555555555555",
+        "attribute-list": [],
+        "artist": {
+          "id": "55555555-5555-5555-5555-555555555555",
+          "name": "Example Remixer"
+        }
+      }
+    ]
+  }
+}
