@@ -20,34 +20,79 @@ Endpoint = Dict[str, Any]  # {"kind": "track"|"composition", "title": ..., "arti
 EvidenceSource = Dict[str, str]  # {"source_name": ..., "source_url": ...}
 
 
-def resolve_track(conn, title: str, artist: Optional[str] = None) -> int:
+def resolve_track(
+    conn,
+    title: str,
+    artist: Optional[str] = None,
+    year: Optional[int] = None,
+    film_or_album: Optional[str] = None,
+) -> int:
+    """Resolve a track by title (+ optional artist), or year/film_or_album
+    when given.
+
+    year/film_or_album are opt-in disambiguation: providing either one
+    switches to an exact match on every provided field, with NO fallback
+    to the looser artist/title-only match. A mismatch there means this is
+    a genuinely different recording (e.g. a same-title, same-singers
+    recreation), not a lookup failure -- falling back would silently
+    collapse two distinct tracks into one, which is exactly the bug this
+    is fixing.
+    """
     normalized = normalize_title(title)
+    disambiguated = year is not None or film_or_album is not None
+
     with conn.cursor() as cur:
-        if artist:
+        if disambiguated:
+            conditions = ["normalized_title = %(normalized)s"]
+            params = {"normalized": normalized}
+            if artist:
+                conditions.append("%(artist)s = ANY(artists)")
+                params["artist"] = artist
+            if year is not None:
+                conditions.append("year = %(year)s")
+                params["year"] = year
+            if film_or_album:
+                conditions.append("film_or_album = %(film)s")
+                params["film"] = film_or_album
+
+            cur.execute(f"SELECT id FROM tracks WHERE {' AND '.join(conditions)}", params)
+            row = cur.fetchone()
+            if row:
+                return row["id"]
+            # No exact match on the given year/film -- fall through to
+            # create, not to a looser lookup.
+        else:
+            if artist:
+                cur.execute(
+                    "SELECT id FROM tracks WHERE normalized_title = %(normalized)s AND %(artist)s = ANY(artists)",
+                    {"normalized": normalized, "artist": artist},
+                )
+                row = cur.fetchone()
+                if row:
+                    return row["id"]
+
             cur.execute(
-                "SELECT id FROM tracks WHERE normalized_title = %(normalized)s AND %(artist)s = ANY(artists)",
-                {"normalized": normalized, "artist": artist},
+                "SELECT id FROM tracks WHERE normalized_title = %(normalized)s",
+                {"normalized": normalized},
             )
             row = cur.fetchone()
             if row:
                 return row["id"]
 
-        cur.execute(
-            "SELECT id FROM tracks WHERE normalized_title = %(normalized)s",
-            {"normalized": normalized},
-        )
-        row = cur.fetchone()
-        if row:
-            return row["id"]
-
         # No match -- create a minimal stub from what this source told us.
         cur.execute(
             """
-            INSERT INTO tracks (title, normalized_title, artists)
-            VALUES (%(title)s, %(normalized)s, %(artists)s)
+            INSERT INTO tracks (title, normalized_title, artists, year, film_or_album)
+            VALUES (%(title)s, %(normalized)s, %(artists)s, %(year)s, %(film)s)
             RETURNING id
             """,
-            {"title": title, "normalized": normalized, "artists": [artist] if artist else None},
+            {
+                "title": title,
+                "normalized": normalized,
+                "artists": [artist] if artist else None,
+                "year": year,
+                "film": film_or_album,
+            },
         )
         track_id = cur.fetchone()["id"]
     conn.commit()
@@ -81,7 +126,13 @@ def resolve_composition(conn, title: str, attributed_to: Optional[str] = None) -
 def resolve_endpoint(conn, endpoint: Endpoint) -> Tuple[str, int]:
     kind = endpoint["kind"]
     if kind == "track":
-        return "track", resolve_track(conn, endpoint["title"], endpoint.get("artist"))
+        return "track", resolve_track(
+            conn,
+            endpoint["title"],
+            endpoint.get("artist"),
+            endpoint.get("year"),
+            endpoint.get("film_or_album"),
+        )
     if kind == "composition":
         return "composition", resolve_composition(conn, endpoint["title"], endpoint.get("attributed_to"))
     raise ValueError(f"Unknown endpoint kind: {kind!r}")
