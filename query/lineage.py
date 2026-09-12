@@ -1,55 +1,63 @@
-"""Trace lineage (remakes/covers/samples/etc.) starting from a given MBID.
+"""Trace lineage (remakes/covers/samples/etc.) from a Track or Composition.
 
-The traversal algorithm (`bfs_lineage`) is deliberately decoupled from the
-database: it takes a `fetch_neighbors(mbid) -> list[dict]` callable, so the
-graph-walking logic can be unit tested with an in-memory fake instead of a
-real Postgres connection. `fetch_neighbors_pg` is the real implementation
-used at runtime.
+Node identity is (entity_type, id) -- 'track' and 'composition' each have
+their own SERIAL id sequence, so an id alone isn't unique across the two;
+relationships are polymorphic on both ends, so traversal has to carry the
+type through.
 
-A plain BFS with per-node SELECTs is enough at Milestone 1 scale (dozens to
-low-thousands of edges). A recursive CTE would be a reasonable next step if
-traversal becomes a bottleneck — not needed yet.
+The traversal algorithm (`bfs_lineage`) stays decoupled from the database:
+it takes a `fetch_neighbors(node) -> list[dict]` callable, so it's still
+unit-testable with an in-memory fake. `fetch_neighbors_pg` is the real
+implementation used at runtime.
 """
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Tuple
+
+Node = Tuple[str, int]  # (entity_type, id) -- entity_type is 'track' or 'composition'
 
 
-def fetch_neighbors_pg(conn, mbid: str) -> List[Dict]:
+def fetch_neighbors_pg(conn, node: Node) -> List[Dict]:
     """Real neighbor fetcher: both directions of the relationships table."""
+    entity_type, entity_id = node
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT target_mbid AS neighbor_mbid, relation_type, direction,
-                   target_entity_type AS neighbor_entity_type, evidence_url
-            FROM relationships WHERE source_mbid = %(mbid)s
+            SELECT target_type AS neighbor_type, target_id AS neighbor_id,
+                   relation_type, raw_label, 'forward' AS direction
+            FROM relationships
+            WHERE source_type = %(type)s AND source_id = %(id)s
             UNION ALL
-            SELECT source_mbid AS neighbor_mbid, relation_type, direction,
-                   source_entity_type AS neighbor_entity_type, evidence_url
-            FROM relationships WHERE target_mbid = %(mbid)s
+            SELECT source_type AS neighbor_type, source_id AS neighbor_id,
+                   relation_type, raw_label, 'backward' AS direction
+            FROM relationships
+            WHERE target_type = %(type)s AND target_id = %(id)s
             """,
-            {"mbid": mbid},
+            {"type": entity_type, "id": entity_id},
         )
         return [dict(row) for row in cur.fetchall()]
 
 
 def bfs_lineage(
-    start_mbid: str,
-    fetch_neighbors: Callable[[str], List[Dict]],
+    start: Node,
+    fetch_neighbors: Callable[[Node], List[Dict]],
     max_depth: int = 3,
 ) -> List[Dict]:
     """Breadth-first traversal collecting every edge reachable within max_depth hops."""
-    visited = {start_mbid}
-    frontier = [start_mbid]
+    visited = {start}
+    frontier = [start]
     edges = []
 
     for depth in range(max_depth):
         next_frontier = []
-        for mbid in frontier:
-            for neighbor in fetch_neighbors(mbid):
-                edges.append({"from_mbid": mbid, "depth": depth + 1, **neighbor})
-                neighbor_mbid = neighbor["neighbor_mbid"]
-                if neighbor_mbid not in visited:
-                    visited.add(neighbor_mbid)
-                    next_frontier.append(neighbor_mbid)
+        for node in frontier:
+            for neighbor in fetch_neighbors(node):
+                neighbor_node = (neighbor["neighbor_type"], neighbor["neighbor_id"])
+                if neighbor_node in visited:
+                    continue  # already discovered -- this is the same edge seen from the other side
+                visited.add(neighbor_node)
+                edges.append(
+                    {"from_type": node[0], "from_id": node[1], "depth": depth + 1, **neighbor}
+                )
+                next_frontier.append(neighbor_node)
         if not next_frontier:
             break
         frontier = next_frontier
@@ -57,8 +65,17 @@ def bfs_lineage(
     return edges
 
 
-def trace(conn, start_mbid: str, max_depth: int = 3) -> List[Dict]:
-    return bfs_lineage(start_mbid, lambda mbid: fetch_neighbors_pg(conn, mbid), max_depth)
+def trace(conn, start: Node, max_depth: int = 3) -> List[Dict]:
+    return bfs_lineage(start, lambda node: fetch_neighbors_pg(conn, node), max_depth)
+
+
+def get_title(conn, node: Node) -> str:
+    entity_type, entity_id = node
+    table = "tracks" if entity_type == "track" else "compositions"
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT title FROM {table} WHERE id = %(id)s", {"id": entity_id})
+        row = cur.fetchone()
+        return row["title"] if row else "?"
 
 
 if __name__ == "__main__":
@@ -66,14 +83,17 @@ if __name__ == "__main__":
 
     from db.connection import get_connection
 
-    if len(sys.argv) != 2:
-        print("Usage: python -m query.lineage <mbid>")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("track", "composition"):
+        print("Usage: python -m query.lineage <track|composition> <id>")
         sys.exit(1)
 
     conn = get_connection()
-    for edge in trace(conn, sys.argv[1]):
+    start: Node = (sys.argv[1], int(sys.argv[2]))
+    print(f"Lineage from {start[0]} #{start[1]} ({get_title(conn, start)}):")
+    for edge in trace(conn, start):
+        neighbor: Node = (edge["neighbor_type"], edge["neighbor_id"])
         print(
-            f"[depth {edge['depth']}] {edge['from_mbid']} "
-            f"--{edge['relation_type']}({edge['direction']})--> "
-            f"{edge['neighbor_mbid']} ({edge['neighbor_entity_type']}) {edge['evidence_url']}"
+            f"[depth {edge['depth']}] {edge['from_type']}#{edge['from_id']} "
+            f"--{edge['relation_type']} ({edge['raw_label']}, {edge['direction']})--> "
+            f"{neighbor[0]}#{neighbor[1]} ({get_title(conn, neighbor)})"
         )
