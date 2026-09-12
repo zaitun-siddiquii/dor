@@ -1,0 +1,162 @@
+"""Reusable lineage-ingestion path.
+
+Given an external, evidence-backed lineage claim -- two endpoint
+descriptions, a canonical relation_type, and one or more evidence
+sources -- resolve each endpoint to a DOR Track or Composition, then
+upsert the Relationship and its Evidence rows. Idempotent: re-running
+the same claim returns the same relationship id and doesn't duplicate
+evidence.
+
+Endpoint resolution is deliberately simple: exact match on
+normalized_title (+ artist, if given), create a minimal row if nothing
+matches. No fuzzy matching -- per the model decision, that's only worth
+building once real duplicate collisions show up.
+"""
+from typing import Any, Dict, List, Optional, Tuple
+
+from ingestion.normalize import normalize_title
+
+Endpoint = Dict[str, Any]  # {"kind": "track"|"composition", "title": ..., "artist"/"attributed_to": ...}
+EvidenceSource = Dict[str, str]  # {"source_name": ..., "source_url": ...}
+
+
+def resolve_track(conn, title: str, artist: Optional[str] = None) -> int:
+    normalized = normalize_title(title)
+    with conn.cursor() as cur:
+        if artist:
+            cur.execute(
+                "SELECT id FROM tracks WHERE normalized_title = %(normalized)s AND %(artist)s = ANY(artists)",
+                {"normalized": normalized, "artist": artist},
+            )
+            row = cur.fetchone()
+            if row:
+                return row["id"]
+
+        cur.execute(
+            "SELECT id FROM tracks WHERE normalized_title = %(normalized)s",
+            {"normalized": normalized},
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        # No match -- create a minimal stub from what this source told us.
+        cur.execute(
+            """
+            INSERT INTO tracks (title, normalized_title, artists)
+            VALUES (%(title)s, %(normalized)s, %(artists)s)
+            RETURNING id
+            """,
+            {"title": title, "normalized": normalized, "artists": [artist] if artist else None},
+        )
+        track_id = cur.fetchone()["id"]
+    conn.commit()
+    return track_id
+
+
+def resolve_composition(conn, title: str, attributed_to: Optional[str] = None) -> int:
+    normalized = normalize_title(title)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM compositions WHERE normalized_title = %(normalized)s",
+            {"normalized": normalized},
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        cur.execute(
+            """
+            INSERT INTO compositions (title, normalized_title, attributed_to)
+            VALUES (%(title)s, %(normalized)s, %(attributed_to)s)
+            RETURNING id
+            """,
+            {"title": title, "normalized": normalized, "attributed_to": attributed_to},
+        )
+        comp_id = cur.fetchone()["id"]
+    conn.commit()
+    return comp_id
+
+
+def resolve_endpoint(conn, endpoint: Endpoint) -> Tuple[str, int]:
+    kind = endpoint["kind"]
+    if kind == "track":
+        return "track", resolve_track(conn, endpoint["title"], endpoint.get("artist"))
+    if kind == "composition":
+        return "composition", resolve_composition(conn, endpoint["title"], endpoint.get("attributed_to"))
+    raise ValueError(f"Unknown endpoint kind: {kind!r}")
+
+
+def upsert_relationship(
+    conn, source: Tuple[str, int], target: Tuple[str, int], relation_type: str, raw_label: Optional[str] = None
+) -> int:
+    source_type, source_id = source
+    target_type, target_id = target
+    params = {
+        "source_type": source_type, "source_id": source_id,
+        "target_type": target_type, "target_id": target_id,
+        "relation_type": relation_type,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id FROM relationships
+            WHERE source_type = %(source_type)s AND source_id = %(source_id)s
+              AND target_type = %(target_type)s AND target_id = %(target_id)s
+              AND relation_type = %(relation_type)s
+            """,
+            params,
+        )
+        row = cur.fetchone()
+        if row:
+            return row["id"]
+
+        cur.execute(
+            """
+            INSERT INTO relationships (source_id, source_type, target_id, target_type, relation_type, raw_label)
+            VALUES (%(source_id)s, %(source_type)s, %(target_id)s, %(target_type)s, %(relation_type)s, %(raw_label)s)
+            RETURNING id
+            """,
+            {**params, "raw_label": raw_label},
+        )
+        rel_id = cur.fetchone()["id"]
+    conn.commit()
+    return rel_id
+
+
+def record_relationship_evidence(conn, relationship_id: int, evidence_sources: List[EvidenceSource]):
+    with conn.cursor() as cur:
+        for src in evidence_sources:
+            cur.execute(
+                """
+                SELECT id FROM evidence
+                WHERE subject_type = 'relationship' AND subject_id = %(id)s AND source_name = %(source_name)s
+                """,
+                {"id": relationship_id, "source_name": src["source_name"]},
+            )
+            if cur.fetchone():
+                continue
+            cur.execute(
+                """
+                INSERT INTO evidence (subject_type, subject_id, source_name, source_url)
+                VALUES ('relationship', %(id)s, %(source_name)s, %(source_url)s)
+                """,
+                {"id": relationship_id, "source_name": src["source_name"], "source_url": src.get("source_url")},
+            )
+    conn.commit()
+
+
+def ingest_lineage_record(
+    conn,
+    source: Endpoint,
+    target: Endpoint,
+    relation_type: str,
+    evidence_sources: List[EvidenceSource],
+    raw_label: Optional[str] = None,
+) -> int:
+    """Resolve both endpoints and upsert the Relationship + its Evidence. Idempotent."""
+    source_node = resolve_endpoint(conn, source)
+    target_node = resolve_endpoint(conn, target)
+    relationship_id = upsert_relationship(conn, source_node, target_node, relation_type, raw_label)
+    record_relationship_evidence(conn, relationship_id, evidence_sources)
+    return relationship_id
