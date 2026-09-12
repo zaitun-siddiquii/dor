@@ -1,86 +1,107 @@
-"""Milestone 1 ingestion CLI.
+"""Ingestion CLI: MusicBrainz as DOR's metadata/entity backbone.
 
-For each seed query: search MusicBrainz for the recording, fetch it with
-relationship includes, normalize the relationships into edges, and upsert
-both the entities and edges into Postgres.
+For each seed query: search MusicBrainz, fetch the best-match recording,
+and upsert it into `tracks` with an `evidence` row recording MusicBrainz
+as the source. This does NOT write to `relationships` -- MusicBrainz's
+relationship data (performance, vocal, etc.) isn't lineage-relevant for
+this domain (confirmed against real ingested data). Populating
+`relationships` is a separate ingestion path against an actual lineage
+source (WhoSampled, Wikipedia, ...), not built yet.
 
 Run:
     python -m ingestion.ingest
 
-This makes real network calls to the MusicBrainz API (rate-limited to
-~1 req/sec by musicbrainzngs) and real writes to whatever DATABASE_URL
-points at. Nothing here is mocked.
+Real network calls, real writes. Nothing mocked.
 """
+import json
 import logging
 import sys
 import time
 
-from db.connection import get_connection, apply_schema
+from db.connection import get_connection
 from ingestion import musicbrainz_client as mb
-from ingestion.normalize import extract_edges, entity_row
+from ingestion.normalize import track_row, evidence_row
 from ingestion.seeds import SEED_QUERIES
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger("ingest")
 
 
-def upsert_entity(conn, mbid, entity_type, entity_data):
-    row = entity_row(mbid, entity_type, entity_data)
+def upsert_track(conn, mbid, recording_data):
+    """Insert or update a track, matched on external_ids->>'mbid'.
+
+    No DB-level unique constraint on external_ids (it's a flexible jsonb
+    crosswalk, not an identity key) -- so identity is resolved here,
+    consistent with the model's "app-level matching, no fuzzy logic yet"
+    decision.
+    """
+    row = track_row(mbid, recording_data)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM tracks WHERE external_ids->>'mbid' = %(mbid)s",
+            {"mbid": mbid},
+        )
+        existing = cur.fetchone()
+        if existing:
+            track_id = existing["id"]
+            cur.execute(
+                """
+                UPDATE tracks SET title = %(title)s,
+                                   normalized_title = %(normalized_title)s,
+                                   artists = %(artists)s
+                WHERE id = %(id)s
+                """,
+                {**row, "id": track_id},
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO tracks (title, normalized_title, artists, external_ids)
+                VALUES (%(title)s, %(normalized_title)s, %(artists)s, %(external_ids)s)
+                RETURNING id
+                """,
+                {**row, "external_ids": json.dumps(row["external_ids"])},
+            )
+            track_id = cur.fetchone()["id"]
+    conn.commit()
+    return track_id
+
+
+def record_evidence(conn, subject_type, subject_id, mbid):
+    row = evidence_row(subject_type, subject_id, mbid)
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO entities (mbid, entity_type, name, disambiguation, raw)
-            VALUES (%(mbid)s, %(entity_type)s, %(name)s, %(disambiguation)s, %(raw)s)
-            ON CONFLICT (mbid) DO UPDATE SET
-                name = EXCLUDED.name,
-                disambiguation = EXCLUDED.disambiguation,
-                raw = EXCLUDED.raw
+            SELECT id FROM evidence
+            WHERE subject_type = %(subject_type)s AND subject_id = %(subject_id)s
+              AND source_name = %(source_name)s
             """,
-            {**row, "raw": _to_json(row["raw"])},
+            row,
         )
-    conn.commit()
-
-
-def upsert_edge(conn, edge):
-    with conn.cursor() as cur:
+        if cur.fetchone():
+            return
         cur.execute(
             """
-            INSERT INTO relationships
-                (source_mbid, target_mbid, source_entity_type, target_entity_type,
-                 relation_type, direction, attributes, evidence_url)
-            VALUES
-                (%(source_mbid)s, %(target_mbid)s, %(source_entity_type)s, %(target_entity_type)s,
-                 %(relation_type)s, %(direction)s, %(attributes)s, %(evidence_url)s)
-            ON CONFLICT (source_mbid, target_mbid, relation_type) DO NOTHING
+            INSERT INTO evidence (subject_type, subject_id, source_name, source_url)
+            VALUES (%(subject_type)s, %(subject_id)s, %(source_name)s, %(source_url)s)
             """,
-            {**edge.as_row(), "attributes": _to_json(edge.attributes)},
+            row,
         )
     conn.commit()
-
-
-def _to_json(value):
-    import json
-
-    return json.dumps(value)
 
 
 def ingest_recording(conn, mbid, title_hint=""):
     response = mb.get_recording_with_relations(mbid)
     recording = response["recording"]
-    upsert_entity(conn, mbid, "recording", recording)
-
-    edges = extract_edges(mbid, "recording", recording)
-    log.info("  %s -> %d relationship(s) found", title_hint or mbid, len(edges))
-    for edge in edges:
-        upsert_edge(conn, edge)
-    return edges
+    track_id = upsert_track(conn, mbid, recording)
+    record_evidence(conn, "track", track_id, mbid)
+    log.info("  %s -> track id %s upserted", title_hint or mbid, track_id)
+    return track_id
 
 
 def run():
     conn = get_connection()
-    apply_schema(conn)
 
-    total_edges = 0
     for title, artist in SEED_QUERIES:
         log.info("Searching MusicBrainz: %r by %r", title, artist)
         try:
@@ -102,11 +123,10 @@ def run():
             best.get("artist-credit-phrase", ""),
             mbid,
         )
-        edges = ingest_recording(conn, mbid, title_hint=title)
-        total_edges += len(edges)
+        ingest_recording(conn, mbid, title_hint=title)
         time.sleep(1)  # stay well inside MusicBrainz's rate limit
 
-    log.info("Done. %d total relationship(s) ingested across %d seeds.", total_edges, len(SEED_QUERIES))
+    log.info("Done.")
 
 
 if __name__ == "__main__":
