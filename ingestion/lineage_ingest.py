@@ -26,6 +26,7 @@ def resolve_track(
     artist: Optional[str] = None,
     year: Optional[int] = None,
     film_or_album: Optional[str] = None,
+    evidence_sources: Optional[List[EvidenceSource]] = None,
 ) -> int:
     """Resolve a track by title (+ optional artist), or year/film_or_album
     when given.
@@ -37,6 +38,13 @@ def resolve_track(
     recreation), not a lookup failure -- falling back would silently
     collapse two distinct tracks into one, which is exactly the bug this
     is fixing.
+
+    If nothing matches, a minimal stub track is created. When
+    evidence_sources is given, that stub immediately gets an evidence
+    trail (same as MusicBrainz-ingested tracks already get) -- so a
+    title-only stub isn't just data with no explanation for why it
+    exists, and can later be matched against MusicBrainz by its title
+    and artist without needing anything else added first.
     """
     normalized = normalize_title(title)
     disambiguated = year is not None or film_or_album is not None
@@ -96,10 +104,14 @@ def resolve_track(
         )
         track_id = cur.fetchone()["id"]
     conn.commit()
+    if evidence_sources:
+        record_evidence(conn, "track", track_id, evidence_sources)
     return track_id
 
 
-def resolve_composition(conn, title: str, attributed_to: Optional[str] = None) -> int:
+def resolve_composition(
+    conn, title: str, attributed_to: Optional[str] = None, evidence_sources: Optional[List[EvidenceSource]] = None
+) -> int:
     normalized = normalize_title(title)
     with conn.cursor() as cur:
         cur.execute(
@@ -120,10 +132,14 @@ def resolve_composition(conn, title: str, attributed_to: Optional[str] = None) -
         )
         comp_id = cur.fetchone()["id"]
     conn.commit()
+    if evidence_sources:
+        record_evidence(conn, "composition", comp_id, evidence_sources)
     return comp_id
 
 
-def resolve_endpoint(conn, endpoint: Endpoint) -> Tuple[str, int]:
+def resolve_endpoint(
+    conn, endpoint: Endpoint, evidence_sources: Optional[List[EvidenceSource]] = None
+) -> Tuple[str, int]:
     kind = endpoint["kind"]
     if kind == "track":
         return "track", resolve_track(
@@ -132,9 +148,12 @@ def resolve_endpoint(conn, endpoint: Endpoint) -> Tuple[str, int]:
             endpoint.get("artist"),
             endpoint.get("year"),
             endpoint.get("film_or_album"),
+            evidence_sources,
         )
     if kind == "composition":
-        return "composition", resolve_composition(conn, endpoint["title"], endpoint.get("attributed_to"))
+        return "composition", resolve_composition(
+            conn, endpoint["title"], endpoint.get("attributed_to"), evidence_sources
+        )
     raise ValueError(f"Unknown endpoint kind: {kind!r}")
 
 
@@ -175,26 +194,36 @@ def upsert_relationship(
     return rel_id
 
 
-def record_relationship_evidence(conn, relationship_id: int, evidence_sources: List[EvidenceSource]):
+def record_evidence(conn, subject_type: str, subject_id: int, evidence_sources: List[EvidenceSource]):
+    """Record evidence rows for a track, composition, or relationship. Idempotent."""
     with conn.cursor() as cur:
         for src in evidence_sources:
             cur.execute(
                 """
                 SELECT id FROM evidence
-                WHERE subject_type = 'relationship' AND subject_id = %(id)s AND source_name = %(source_name)s
+                WHERE subject_type = %(subject_type)s AND subject_id = %(subject_id)s AND source_name = %(source_name)s
                 """,
-                {"id": relationship_id, "source_name": src["source_name"]},
+                {"subject_type": subject_type, "subject_id": subject_id, "source_name": src["source_name"]},
             )
             if cur.fetchone():
                 continue
             cur.execute(
                 """
                 INSERT INTO evidence (subject_type, subject_id, source_name, source_url)
-                VALUES ('relationship', %(id)s, %(source_name)s, %(source_url)s)
+                VALUES (%(subject_type)s, %(subject_id)s, %(source_name)s, %(source_url)s)
                 """,
-                {"id": relationship_id, "source_name": src["source_name"], "source_url": src.get("source_url")},
+                {
+                    "subject_type": subject_type,
+                    "subject_id": subject_id,
+                    "source_name": src["source_name"],
+                    "source_url": src.get("source_url"),
+                },
             )
     conn.commit()
+
+
+def record_relationship_evidence(conn, relationship_id: int, evidence_sources: List[EvidenceSource]):
+    record_evidence(conn, "relationship", relationship_id, evidence_sources)
 
 
 def ingest_lineage_record(
@@ -206,8 +235,8 @@ def ingest_lineage_record(
     raw_label: Optional[str] = None,
 ) -> int:
     """Resolve both endpoints and upsert the Relationship + its Evidence. Idempotent."""
-    source_node = resolve_endpoint(conn, source)
-    target_node = resolve_endpoint(conn, target)
+    source_node = resolve_endpoint(conn, source, evidence_sources)
+    target_node = resolve_endpoint(conn, target, evidence_sources)
     relationship_id = upsert_relationship(conn, source_node, target_node, relation_type, raw_label)
     record_relationship_evidence(conn, relationship_id, evidence_sources)
     return relationship_id
